@@ -1,0 +1,241 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signed() { return request.auth != null; }
+    function isAdmin() { return signed() && exists(/databases/$(db)/documents/admins/$(request.auth.uid)); }
+    function changes(k) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(k); }
+    function byMe(f) { return f == request.auth.uid || (f == 'admin' && isAdmin()); }
+    function inChat(c) { return signed() && (request.auth.uid in c.members || ('admin' in c.members && isAdmin())); }
+
+    match /admins/{u} { allow read: if signed() && request.auth.uid == u; }
+    match /settings/{d} { allow read: if true; allow write: if isAdmin(); }
+    match /stats/visits {
+      allow read: if true;
+      allow create: if request.resource.data.count == 1;
+      allow update: if request.resource.data.keys().hasOnly(['count']) && request.resource.data.count == resource.data.count + 1;
+    }
+    // Eventos: lectura pública. Cualquiera puede SOLO sumar 1 al contador de cupos (taken) o de espera (waitN) al reservar.
+    match /events/{d} {
+      allow read: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (changes(['taken','seq'])
+            && request.resource.data.taken == resource.data.get('taken', 0) + 1
+            && request.resource.data.taken <= resource.data.cap
+            && request.resource.data.seq == resource.data.get('seq', 0) + 1)
+        || (changes(['waitN','seq'])
+            && resource.data.get('wait', false) == true
+            && request.resource.data.waitN == resource.data.get('waitN', 0) + 1
+            && request.resource.data.seq == resource.data.get('seq', 0) + 1);
+    }
+    match /voices/{d} {
+      allow read: if true;
+      allow create: if request.resource.data.keys().hasOnly(['type','name','text','d','ts','emo'])
+        && request.resource.data.type in ['Comentario','Denuncia','Reclamación']
+        && request.resource.data.get('emo','') in ['','felicidad','tristeza','soledad','esperanza','gratitud','miedo','enojo','amor']
+        && request.resource.data.text.size() <= 2000;
+      allow update, delete: if isAdmin();
+    }
+    // Mensajes sin emoción: solo la administración los lee y decide dónde publicarlos.
+    match /vpend/{d} {
+      allow create: if request.resource.data.keys().hasOnly(['type','name','text','d','ts'])
+        && request.resource.data.type in ['Comentario','Denuncia','Reclamación']
+        && request.resource.data.text.size() <= 2000
+        && request.resource.data.name.size() <= 200;
+      allow read, delete: if isAdmin();
+    }
+    // Reservas: el ID del documento es el código único. Quien reserva no puede leerlas (privacidad); la socia ve solo las suyas.
+    match /reservations/{d} {
+      allow create: if request.resource.data.st in ['pendiente', 'espera']
+        && request.resource.data.code == d
+        && request.resource.data.name.size() < 200
+        && (request.resource.data.uid == '' || (signed() && request.resource.data.uid == request.auth.uid))
+        && request.resource.data.keys().hasOnly(['ev','name','ced','tel','mail','uid','code','ts','st','counted','pos']);
+      allow read: if isAdmin() || (signed() && resource.data.uid == request.auth.uid);
+      allow update: if isAdmin() || (signed() && resource.data.uid == request.auth.uid && changes(['proof','proofTs','cash','cashTs']));
+      allow delete: if isAdmin();
+    }
+    // Cupo asignado: solo existe si la reserva tiene cupo (o si la administradora se lo dio). Se consulta por código exacto.
+    match /spots/{k} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isAdmin() || (existsAfter(/databases/$(db)/documents/reservations/$(k))
+        && getAfter(/databases/$(db)/documents/reservations/$(k)).data.st == 'pendiente'
+        && request.resource.data.keys().hasOnly(['ev','ts']));
+      allow update, delete: if isAdmin();
+    }
+    // Comprobantes de pago enviados con el código (solo quien tiene cupo puede enviarlos).
+    match /proofs/{d} {
+      allow create: if request.resource.data.keys().hasOnly(['code','url','ts','cash'])
+        && request.resource.data.get('url', '').size() < 700
+        && exists(/databases/$(db)/documents/spots/$(request.resource.data.code));
+      allow read, delete: if isAdmin();
+    }
+    // Certificados: se consulta por clave exacta (cédula, teléfono o nombre). No se puede listar.
+    match /certs/{k} { allow get: if true; allow list: if false; allow write: if isAdmin(); }
+    match /certlist/{d} { allow read, write: if isAdmin(); }
+    // Certificados diseñados: cada uno se abre solo con su código exacto (no se puede listar).
+    match /certpub/{c} { allow get: if true; allow list: if false; allow write: if isAdmin(); }
+    // Plantillas de diseño de certificados (solo administración).
+    match /certtpl/{d} { allow read, write: if isAdmin(); }
+    // ===== NUEVO: Tómbola y asistentes (solo administración) =====
+    match /raffles/{d} { allow read, write: if isAdmin(); }
+    match /attendees/{d} { allow read, write: if isAdmin(); }
+
+    // ===== NUEVO: Galerías de fotos de eventos (todos ven; solo la administración sube) =====
+    match /galleries/{d} { allow read: if true; allow write: if isAdmin(); }
+
+    // ===== NUEVO: Tienda de Gemas =====
+    // Productos: el público solo ve los activos; la administración ve y edita todos.
+    match /products/{d} {
+      allow get: if true;
+      allow list: if isAdmin() || resource.data.active == true;
+      allow create, update, delete: if isAdmin();
+    }
+    // Compras: el número de compra (ID del documento) es secreto; quien lo tiene puede verla y adjuntar su comprobante.
+    match /orders/{d} {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create: if request.resource.data.code == d
+        && request.resource.data.st == 'nueva'
+        && request.resource.data.keys().hasOnly(['code','items','total','name','tel','ced','mail','addr','deliv','pay','bank','note','uid','ts','st'])
+        && request.resource.data.keys().hasAll(['code','items','total','name','tel','pay','ts','st'])
+        && request.resource.data.items is list && request.resource.data.items.size() >= 1 && request.resource.data.items.size() <= 30
+        && request.resource.data.total is number && request.resource.data.total > 0 && request.resource.data.total < 10000000
+        && s(request.resource.data.name, 2, 100) && s(request.resource.data.tel, 7, 25)
+        && s(request.resource.data.get('ced', ''), 0, 20) && s(request.resource.data.get('mail', ''), 0, 80)
+        && s(request.resource.data.get('addr', ''), 0, 300) && s(request.resource.data.get('note', ''), 0, 200)
+        && request.resource.data.pay in ['transferencia', 'efectivo']
+        && request.resource.data.get('deliv', 'pickup') in ['pickup', 'deliv'];
+      allow update: if isAdmin()
+        || (resource.data.st in ['nueva', 'revision']
+            && changes(['proof','proofTs','bank','st'])
+            && request.resource.data.st in ['nueva', 'revision']
+            && s(request.resource.data.get('proof', ''), 0, 600)
+            && s(request.resource.data.get('bank', ''), 0, 60));
+      allow delete: if isAdmin();
+    }
+
+    // ===== NUEVO: Emprendimiento =====
+    // Cualquiera puede AGREGAR su negocio sin cuenta (con límites de tamaño). Solo la administración edita o borra.
+    // Se publica al instante solo si la administración activó «Publicar al instante»; si no, queda por aprobar (ok:false).
+    function negOpen() { return exists(/databases/$(db)/documents/settings/site) && get(/databases/$(db)/documents/settings/site).data.get('negAuto', false) == true; }
+    function pmaxOf(r) { return r.get('photoMax', 3) - 1; }
+    function s(v, a, b) { return v is string && v.size() >= a && v.size() <= b; }
+    match /negocios/{d} {
+      allow get, list: if isAdmin() || resource.data.ok == true || (signed() && resource.data.get('uid', '') == request.auth.uid);
+      allow create: if isAdmin() || (
+        signed() && request.resource.data.get('uid', '') == request.auth.uid
+        && request.resource.data.keys().hasOnly(['name','cat','desc','wa','tel','mail','ig','addr','cover','logo','photos','more','ok','ts','uid'])
+        && request.resource.data.keys().hasAll(['name','cat','wa','ok','ts'])
+        && s(request.resource.data.name, 2, 60) && s(request.resource.data.cat, 2, 30)
+        && s(request.resource.data.wa, 7, 20)
+        && s(request.resource.data.get('desc', ''), 0, 400) && s(request.resource.data.get('tel', ''), 0, 20)
+        && s(request.resource.data.get('mail', ''), 0, 80) && s(request.resource.data.get('ig', ''), 0, 100)
+        && s(request.resource.data.get('addr', ''), 0, 120)
+        && s(request.resource.data.get('cover', ''), 0, 400) && s(request.resource.data.get('logo', ''), 0, 400)
+        && request.resource.data.get('photos', []) is list && request.resource.data.get('photos', []).size() <= 2
+        && request.resource.data.get('more', false) is bool
+        && (request.resource.data.ok == false || (request.resource.data.ok == true && negOpen())));
+      // La dueña puede editar los datos de su negocio (no la aprobación, ni el destacado, ni a quién pertenece)
+      allow update: if isAdmin() || (signed() && resource.data.get('uid', '') == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','cat','desc','wa','tel','mail','ig','addr','cover','logo','photos','more'])
+        && s(request.resource.data.name, 2, 60) && s(request.resource.data.cat, 2, 30) && s(request.resource.data.wa, 7, 20)
+        && s(request.resource.data.get('desc', ''), 0, 400) && s(request.resource.data.get('tel', ''), 0, 20)
+        && s(request.resource.data.get('mail', ''), 0, 80) && s(request.resource.data.get('ig', ''), 0, 100)
+        && s(request.resource.data.get('addr', ''), 0, 120)
+        && request.resource.data.get('photos', []) is list && request.resource.data.get('photos', []).size() <= pmaxOf(resource.data));
+      allow delete: if isAdmin();
+    }
+    // Visitas a un negocio (una por teléfono, canal y día); la dueña y la administración las leen
+    match /hits/{d} {
+      allow read: if isAdmin() || (signed() && resource.data.ou == request.auth.uid);
+      allow create: if request.resource.data.keys().hasOnly(['nid','ch','ou','ts','d'])
+        && request.resource.data.ch in ['wa','ig','tel','mail','view']
+        && request.resource.data.nid is string && d.matches(request.resource.data.nid + '_.*')
+        && request.resource.data.ou is string && request.resource.data.ou != ''
+        && request.resource.data.ou == get(/databases/$(db)/documents/negocios/$(request.resource.data.nid)).data.get('uid', '');
+      allow delete: if isAdmin();
+    }
+    // Reclamos de negocios ya publicados
+    match /claims/{d} {
+      allow read: if isAdmin() || (signed() && resource.data.uid == request.auth.uid);
+      allow create: if signed() && request.resource.data.keys().hasOnly(['nid','uid','bname','who','ts'])
+        && request.resource.data.uid == request.auth.uid && d == request.resource.data.nid + '_' + request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+    // Pedidos de ayuda con usuario o clave
+    match /helps/{d} {
+      allow create: if request.resource.data.keys().hasOnly(['name','contact','user','ts'])
+        && s(request.resource.data.name, 1, 60) && s(request.resource.data.contact, 3, 80) && s(request.resource.data.get('user', ''), 0, 30);
+      allow read, update, delete: if isAdmin();
+    }
+    // Opiniones con estrellas (1 por teléfono y negocio; solo la administración puede borrar)
+    match /reviews/{d} {
+      allow read: if true;
+      allow create: if request.resource.data.keys().hasOnly(['nid','stars','name','text','d','ts'])
+        && request.resource.data.keys().hasAll(['nid','stars','ts'])
+        && request.resource.data.stars is int && request.resource.data.stars >= 1 && request.resource.data.stars <= 5
+        && request.resource.data.nid is string && d.matches(request.resource.data.nid + '_.*')
+        && exists(/databases/$(db)/documents/negocios/$(request.resource.data.nid))
+        && s(request.resource.data.get('name', ''), 0, 60) && s(request.resource.data.get('text', ''), 0, 500);
+      allow delete: if isAdmin();
+    }
+    // Historia (carta larga para las socias)
+    match /story/{d} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    // Anuncios (ventana emergente y bandita)
+    match /ads/{d} {
+      allow get, list: if isAdmin() || resource.data.active == true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Historial de promociones enviadas
+    match /promos/{d} {
+      allow read, create, delete: if isAdmin();
+    }
+    match /negcats/{d} {
+      allow read: if true;
+      allow create: if isAdmin() || (d.size() <= 40 && request.resource.data.keys().hasOnly(['name']) && s(request.resource.data.name, 2, 30));
+      allow update, delete: if isAdmin();
+    }
+
+    match /profiles/{u} {
+      allow read: if signed();
+      allow create: if signed() && request.auth.uid == u;
+      allow update: if signed() && request.auth.uid == u && changes(['needs','notesSeen','name','inst','avisos']) && request.resource.data.get('inst', true) is bool && request.resource.data.get('avisos', true) is bool;
+    }
+    match /private/{u} {
+      allow read: if signed() && (request.auth.uid == u || isAdmin());
+      allow create, update: if signed() && request.auth.uid == u;
+    }
+    match /books/{d} { allow read: if signed(); allow write: if isAdmin(); }
+    match /posts/{p} {
+      allow read: if signed();
+      allow create: if signed() && byMe(request.resource.data.byId);
+      allow update: if signed() && changes(['likes','comments']);
+      allow delete: if signed() && (resource.data.byId == request.auth.uid || isAdmin());
+    }
+    match /polls/{p} {
+      allow read: if signed();
+      allow create: if signed() && byMe(request.resource.data.by);
+      allow update: if signed() && changes(['votes']);
+      allow delete: if signed() && (resource.data.by == request.auth.uid || isAdmin());
+    }
+    match /chats/{c} {
+      allow read: if inChat(resource.data);
+      allow create: if inChat(request.resource.data);
+      match /msgs/{m} {
+        allow read: if inChat(get(/databases/$(db)/documents/chats/$(c)).data);
+        allow create: if inChat(get(/databases/$(db)/documents/chats/$(c)).data) && byMe(request.resource.data.by);
+      }
+    }
+    match /notes/{n} {
+      allow read: if signed() && (resource.data.to == request.auth.uid || resource.data.to == 'all' || (resource.data.to == 'admin' && isAdmin()));
+      allow create: if signed() && byMe(request.resource.data.by) && (request.resource.data.to != 'all' || isAdmin());
+      allow delete: if isAdmin();
+    }
+  }
+}
